@@ -21,6 +21,7 @@
 #define ARDUINOFDC_H
 
 #include "Arduino.h"
+#include "ArduinoFDC_pins.h"
 
 // return status for readSector/writeSector and formatDisk functions
 #define S_OK         0  // no error

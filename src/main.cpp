@@ -2,6 +2,9 @@
 #include "ArduinoFDC.h"
 #include <stdint.h>
 #include "i2cHandler.h"
+#include "ArduDOS.h"
+#include "ff.h"
+#include "sectorSkew.h"
 
 #if 0
 
@@ -77,8 +80,13 @@ disk_status_t diskStatus = STATUS_OK;
 #define DATA_BUFFER_LENGTH    512
 #define SECTOR_BUFFER_LENGTH  (DATA_BUFFER_LENGTH + 4)   // Sector buffer should be set to the expected size of one disk sector + 4 bytes
 
+#define DISK_MOTOR_IDLE_TIMEOUT_MS  4000
+
+extern FATFS FatFs;
+
 // Sector and data buffer
-uint8_t sectorBuffer[SECTOR_BUFFER_LENGTH];
+// uint8_t sectorBuffer[SECTOR_BUFFER_LENGTH];
+uint8_t *sectorBuffer;
 uint8_t *buffer;
 
 // Sector buffer offset (defaults to 0 on startup)
@@ -334,15 +342,29 @@ uint8_t i2cTxDataRequest()
   return data;
 }
 
+// void errorCheck(FRESULT rc)
+// {
+//     Serial.print((rc == FR_OK) ? " OK " : " FAIL ");
+//     Serial.println(rc);
+//     if (rc != FR_OK)
+//     {
+//         for (;;);
+//     }
+// }
+
 void setup() {
+  // FATFS fatfs;
+  // FRESULT rc;
+
   Serial.begin(115200);
   Serial.println(F("I2C FDC Startup"));
 
   // Setup buffer pointer (actual sector data is in sectorBuffer[1..512])
+  sectorBuffer = &FatFs.win[0];
   buffer = &sectorBuffer[1];
 
   // Initialize ArduinoFDC
-  ArduinoFDC.begin();
+  ArduinoFDC.begin(ArduinoFDCClass::DT_3_HD, ArduinoFDCClass::DT_5_DDonHD); // Drive A: 3.5" HD, drive B: 5.25" DD on HD
   ArduinoFDC.selectDrive(0);
 
   I2CH_attachSlaveRxEvent(i2cRx);
@@ -350,27 +372,67 @@ void setup() {
   I2CH_attachSlaveTxEvent(i2cTxDataRequest);
 
   I2CH_init();
-  I2CH_setAddress(0x50);
+  I2CH_setAddress(0x60);
+
+  // Timing debug
+  pinMode(A2, OUTPUT);
+  digitalWrite(A2, LOW);
+
+  // // Test
+  // Serial.println("Mount volume");
+  // rc = pf_mount(&fatfs);
+  // errorCheck(rc);
+
+  // Serial.println("Open file\r");
+  // rc = pf_open("VIA.LST");
+  // errorCheck(rc);
 }
 
-#if 0
-void lbaToTrackSector(uint16_t targetLba, uint8_t *diskTrack, uint8_t *diskSector, uint8_t *diskSide)
+#if 1
+// RJW: This mapping matches standard Floppies formatted in Windows
+void lbaToTrackSector(uint16_t targetLba, uint8_t *diskTrack, uint8_t *diskSide, uint8_t *diskSector)
 {
-  // First find the track number
-  *diskTrack = (targetLba/2) / ArduinoFDC.numSectors();
+  uint8_t numSectors = ArduinoFDC.numSectors();
+  uint8_t numSectorsX2 = numSectors * 2;
 
-  // Then find the sector in that track (they start from 1)
-  *diskSector = ((targetLba/2) % ArduinoFDC.numSectors()) + 1;
+  *diskSide = 0;
+  *diskTrack = targetLba / numSectorsX2;
+  *diskSector = targetLba % numSectorsX2;
+  if (*diskSector >= numSectors)
+  {
+    *diskSide = 1;
+    *diskSector -= numSectors;
+  }
+  *diskSector += 1;
 
-  // Finally, determine the side
-  *diskSide = targetLba % 2;
+#if 0
+  // Provide sector skew for performance
+  const uint8_t skewMap2[]  = {1, 3, 5, 7, 9, 11, 13, 15, 17, 2, 4, 6, 8, 10, 12, 14, 16, 18};
+  const uint8_t skewMap3[]  = {1, 4, 7, 10, 13, 46, 2, 5, 8, 11, 14, 17, 3, 6, 9, 12, 15, 18};
+  const uint8_t skewMap6[]  = {1, 7, 13, 2, 8, 14, 3, 9, 15, 4, 10, 16, 5, 11, 17, 6, 12, 18};
+  const uint8_t skewMap12[] = {1, 13, 8, 3, 15, 10, 5, 17, 12, 7, 2, 14, 9, 4, 16, 11, 6, 18};
+  const uint8_t skewMap13[] = {1, 14, 10, 6, 2, 15, 11, 7, 3, 16, 12, 8, 4, 17, 13, 9, 5, 18};
+  *diskSector = skewMap12[(*diskSector)-1];
+#endif
 
-  Serial.print(F(" TRACK "));
+  performSectorSkew(diskSector, 12, numSectors);
+
+  // BELOW IS INCORRECT!
+  // // Disk side alternates on even/odd LBA number
+  // *diskSide = targetLba % 2;
+
+  // // First find the track number
+  // *diskTrack = targetLbaD2 / ArduinoFDC.numSectors();
+
+  // // Then find the sector in that track (they start from 1)
+  // *diskSector = ((targetLba/2) % ArduinoFDC.numSectors()) + 1;
+
+  Serial.print(F(" -> CHS: "));
   Serial.print(*diskTrack);
-  Serial.print(F(" SECTOR "));
-  Serial.print(*diskSector);
-  Serial.print(F(" SIDE "));
-  Serial.println(*diskSide);
+  Serial.print(' ');
+  Serial.print(*diskSide);
+  Serial.print(' ');
+  Serial.println(*diskSector);
 }
 #else
 // RJW: Noiser version! :D (increases tracks first before sectors and applies a skew!)
@@ -393,12 +455,12 @@ void lbaToTrackSector(uint16_t targetLba, uint8_t *diskTrack, uint8_t *diskSecto
   // Finally, determine the side
   *diskSide = (targetLba / (tracks * ArduinoFDC.numSectors()));
 
-  Serial.print(F(" TRACK "));
+  Serial.printf(F(" CHS: "));
   Serial.print(*diskTrack);
-  Serial.print(F(" SECTOR "));
-  Serial.print(*diskSector);
-  Serial.print(F(" SIDE "));
-  Serial.println(*diskSide);
+  Serial.print(' ');
+  Serial.print(*diskSide);
+  Serial.print(' ');
+  Serial.println(*diskSector);
 }
 #endif
 
@@ -415,9 +477,11 @@ disk_status_t fdcStatusToDiskStatus(uint8_t diskStatus, bool isWrite)
     return STATUS_OK;
 
   case S_NOTREADY:
+    Serial.println(F("  ERROR: NOT READY"));
     return NOT_READY;
 
   case S_READONLY:
+    Serial.println(F("  ERROR: WRITE PROTECTED"));
     return WRITE_PROTECTED;
 
   case S_NOSYNC:
@@ -425,14 +489,32 @@ disk_status_t fdcStatusToDiskStatus(uint8_t diskStatus, bool isWrite)
   case S_INVALIDID:
   case S_CRC:
   case S_NOTRACK0:
+    Serial.println(F("  ERROR: R/W ERROR"));
     return (isWrite) ? WRITE_ERROR : READ_ERROR;
 
   default:
+    Serial.println(F("  ERROR: INVALID PARAM"));
     return INVALID_PARAM;
   }
 }
 
+String serialCmd;
+uint32_t diskMotorStartTime;
+
 void loop() {
+  if (Serial.available())
+  {
+    // Serial.println("Char detected");
+    serialCmd = Serial.readString();
+    Serial.println(serialCmd);
+    serialCmd.trim();
+    if (serialCmd == "dos")
+    {
+      Serial.println(F("Entering ArduDOS"));
+      arduDOS();
+    }
+  }
+
   // Check for new disk action
   // RJW: Since this is a byte-sized variable, interrupts shouldn't need to be disabled
   if (diskRequest != IDLE)
@@ -442,15 +524,19 @@ void loop() {
     // Disable I2C Slave  interface until disk action is complete
     I2CH_disable();
 
+    // Turn on motor early
+    diskMotorStartTime = millis();
+    ArduinoFDC.motorOn();
+
     // TODO: Perform disk action, save status
-    Serial.println(F("Perform disk action"));
+    // Serial.println(F("Perform disk action"));
     switch (diskRequest)
     {
     case PERFORM_READ:
       Serial.print(F("  READ @ LBA "));
       Serial.print(lba);
 
-      lbaToTrackSector(lba, &track, &sector, &side);
+      lbaToTrackSector(lba, &track, &side, &sector);
 
       if (isTrackSectorValid(track, sector))
       {
@@ -458,7 +544,9 @@ void loop() {
       }
       else
       {
+        digitalWrite(A2, HIGH);
         result = ArduinoFDC.readSector(track, side, sector, sectorBuffer);
+        digitalWrite(A2, LOW);
         diskStatus = fdcStatusToDiskStatus(result, false);
       }
 
@@ -467,9 +555,9 @@ void loop() {
 
     case PERFORM_WRITE:
       Serial.print(F("  WRITE @ LBA "));
-      Serial.println(lba);
+      Serial.print(lba);
 
-      lbaToTrackSector(lba, &track, &sector, &side);
+      lbaToTrackSector(lba, &track, &side, &sector);
 
       if (isTrackSectorValid(track, sector))
       {
@@ -497,12 +585,19 @@ void loop() {
       break;
     }
 
-    Serial.println(F("Disk action complete"));
+    // Serial.println(F("Disk action complete"));
 
     // Reset disk action
     diskRequest = IDLE;
 
     // Re-enable I2C Slave interface
     I2CH_init();
+  }
+
+  // Turn off disk motor after idle timeout
+  if (ArduinoFDC.motorRunning() && ((millis() - diskMotorStartTime) >= DISK_MOTOR_IDLE_TIMEOUT_MS))
+  {
+    Serial.println(F("Disk motor off (Idle timeout)"));
+    ArduinoFDC.motorOff();
   }
 }

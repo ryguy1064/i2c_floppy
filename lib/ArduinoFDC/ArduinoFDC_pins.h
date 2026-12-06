@@ -16,8 +16,8 @@
 #define PIN_TRACK0    11  // can be changed to different pin
 #define PIN_WRITEPROT 12  // can be changed to different pin or commented out
 #define PIN_DENSITY   13  // can be changed to different pin or commented out
-#define PIN_MOTORB    A0  // can be changed to different pin or commented out (together with PIN_SELECTB)
-#define PIN_SELECTB   A1  // can be changed to different pin or commented out (together with PIN_MOTORB)
+// #define PIN_MOTORB    A0  // can be changed to different pin or commented out (together with PIN_SELECTB)
+// #define PIN_SELECTB   A1  // can be changed to different pin or commented out (together with PIN_MOTORB)
 
 #elif defined(__AVR_ATmega32U4__)
 
