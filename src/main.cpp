@@ -82,12 +82,61 @@ disk_status_t diskStatus = STATUS_OK;
 
 #define DISK_MOTOR_IDLE_TIMEOUT_MS  4000
 
+// The logical sector skew (SECTOR_SKEW) is set in lib/Helpers/sectorSkew.h
+
+// Read-ahead: after reading a sector, also read the next LBA into a second buffer so that
+// a sequential read of it can be answered without waiting for the disk.
+#define READ_AHEAD_ENABLE  1
+
+// Background read-ahead (inactive). When 1, the next sector is prefetched while the I2C
+// interface is enabled and the SBC is pulling the current sector. ArduinoFDC reads with
+// interrupts disabled, so for up to ~25 ms the AVR TWI holds SCL low (clock stretching).
+// Only enable this once the SBC's I2C master waits while SCL is held low.
+// When 0, the next sector is read back-to-back with the requested one while I2C is disabled.
+#define READ_AHEAD_BACKGROUND  0
+
 extern FATFS FatFs;
 
-// Sector and data buffer
-// uint8_t sectorBuffer[SECTOR_BUFFER_LENGTH];
+// Sector and data buffer (currently served to the I2C interface).
+// sectorBuffer holds the raw sector (data in sectorBuffer[1..512]); buffer points to the data.
 uint8_t *sectorBuffer;
 uint8_t *buffer;
+
+#if READ_AHEAD_ENABLE
+// Second sector buffer, holding the read-ahead sector
+static uint8_t aheadSectorBuffer[SECTOR_BUFFER_LENGTH];
+uint8_t *aheadSector;
+uint8_t *aheadData;
+uint16_t aheadLba;
+bool aheadValid = false;
+
+#if READ_AHEAD_BACKGROUND
+// LBA waiting to be prefetched in the background
+uint16_t prefetchLba;
+bool prefetchPending = false;
+#endif
+
+// Swap the served buffer with the read-ahead buffer.
+// Only call while the I2C interface cannot access the buffers (disabled).
+static void swapBuffers()
+{
+  uint8_t *tmp = sectorBuffer;
+  sectorBuffer = aheadSector;
+  aheadSector = tmp;
+
+  tmp = buffer;
+  buffer = aheadData;
+  aheadData = tmp;
+}
+
+static inline void invalidateReadAhead()
+{
+  aheadValid = false;
+#if READ_AHEAD_BACKGROUND
+  prefetchPending = false;
+#endif
+}
+#endif
 
 // Sector buffer offset (defaults to 0 on startup)
 uint16_t bufferOffset = 0;
@@ -342,6 +391,16 @@ uint8_t i2cTxDataRequest()
   return data;
 }
 
+// Print the free RAM between the heap/static data and the stack
+static void printFreeRam()
+{
+  extern int __heap_start, *__brkval;
+  int v;
+  int freeRam = (int)&v - (__brkval == 0 ? (int)&__heap_start : (int)__brkval);
+  Serial.print(F("Free RAM: "));
+  Serial.println(freeRam);
+}
+
 // void errorCheck(FRESULT rc)
 // {
 //     Serial.print((rc == FR_OK) ? " OK " : " FAIL ");
@@ -362,6 +421,12 @@ void setup() {
   // Setup buffer pointer (actual sector data is in sectorBuffer[1..512])
   sectorBuffer = &FatFs.win[0];
   buffer = &sectorBuffer[1];
+#if READ_AHEAD_ENABLE
+  aheadSector = &aheadSectorBuffer[0];
+  aheadData = &aheadSector[1];
+#endif
+
+  printFreeRam();
 
   // Initialize ArduinoFDC
   ArduinoFDC.begin(ArduinoFDCClass::DT_3_HD, ArduinoFDCClass::DT_5_DDonHD); // Drive A: 3.5" HD, drive B: 5.25" DD on HD
@@ -390,7 +455,7 @@ void setup() {
 
 #if 1
 // RJW: This mapping matches standard Floppies formatted in Windows
-void lbaToTrackSector(uint16_t targetLba, uint8_t *diskTrack, uint8_t *diskSide, uint8_t *diskSector)
+void lbaToTrackSector(uint16_t targetLba, uint8_t *diskTrack, uint8_t *diskSide, uint8_t *diskSector, bool printChs = true)
 {
   uint8_t numSectors = ArduinoFDC.numSectors();
   uint8_t numSectorsX2 = numSectors * 2;
@@ -415,7 +480,7 @@ void lbaToTrackSector(uint16_t targetLba, uint8_t *diskTrack, uint8_t *diskSide,
   *diskSector = skewMap12[(*diskSector)-1];
 #endif
 
-  performSectorSkew(diskSector, 12, numSectors);
+  performSectorSkew(diskSector, SECTOR_SKEW, numSectors);
 
   // BELOW IS INCORRECT!
   // // Disk side alternates on even/odd LBA number
@@ -427,12 +492,15 @@ void lbaToTrackSector(uint16_t targetLba, uint8_t *diskTrack, uint8_t *diskSide,
   // // Then find the sector in that track (they start from 1)
   // *diskSector = ((targetLba/2) % ArduinoFDC.numSectors()) + 1;
 
-  Serial.print(F(" -> CHS: "));
-  Serial.print(*diskTrack);
-  Serial.print(' ');
-  Serial.print(*diskSide);
-  Serial.print(' ');
-  Serial.println(*diskSector);
+  if (printChs)
+  {
+    Serial.print(F(" -> CHS: "));
+    Serial.print(*diskTrack);
+    Serial.print(' ');
+    Serial.print(*diskSide);
+    Serial.print(' ');
+    Serial.println(*diskSector);
+  }
 }
 #else
 // RJW: Noiser version! :D (increases tracks first before sectors and applies a skew!)
@@ -498,6 +566,47 @@ disk_status_t fdcStatusToDiskStatus(uint8_t diskStatus, bool isWrite)
   }
 }
 
+#if READ_AHEAD_ENABLE
+// Read nextLba into the read-ahead buffer.
+// In foreground mode this must run immediately after nextLba-1 was read: with SECTOR_SKEW 1 the
+// next physical sector is about to pass under the head (only the inter-sector gap, ~2 ms, away),
+// so nothing slow (e.g. serial output) may happen before the read. If nextLba is on another
+// track, the seek would miss it anyway, so it is not prefetched.
+static void readAhead(uint16_t nextLba, bool sameTrackOnly)
+{
+  uint8_t track, side, sector, result;
+  uint8_t sectorsPerCylinder = ArduinoFDC.numSectors() * 2;
+
+  aheadValid = false;
+
+  if ((nextLba == 0) ||
+      (sameTrackOnly && ((nextLba / sectorsPerCylinder) != ((nextLba - 1) / sectorsPerCylinder))))
+  {
+    return;
+  }
+
+  lbaToTrackSector(nextLba, &track, &side, &sector, false);
+  if (isTrackSectorValid(track, sector))
+  {
+    return;
+  }
+
+  digitalWrite(A2, HIGH);
+  result = ArduinoFDC.readSector(track, side, sector, aheadSector);
+  digitalWrite(A2, LOW);
+
+  if (result == S_OK)
+  {
+    aheadLba = nextLba;
+    aheadValid = true;
+  }
+
+  Serial.print(F("  READ-AHEAD @ LBA "));
+  Serial.print(nextLba);
+  Serial.println(aheadValid ? F(" OK") : F(" FAILED"));
+}
+#endif
+
 String serialCmd;
 uint32_t diskMotorStartTime;
 
@@ -511,7 +620,12 @@ void loop() {
     if (serialCmd == "dos")
     {
       Serial.println(F("Entering ArduDOS"));
+      printFreeRam();
       arduDOS();
+#if READ_AHEAD_ENABLE
+      // ArduDOS uses FatFs.win, which may be either sector buffer
+      invalidateReadAhead();
+#endif
     }
   }
 
@@ -536,6 +650,23 @@ void loop() {
       Serial.print(F("  READ @ LBA "));
       Serial.print(lba);
 
+#if READ_AHEAD_ENABLE
+      if (aheadValid && (lba == aheadLba))
+      {
+        // Cache hit: the requested sector is already in the read-ahead buffer
+        Serial.println(F(" (read-ahead hit)"));
+        swapBuffers();
+        aheadValid = false;
+        diskStatus = STATUS_OK;
+#if READ_AHEAD_BACKGROUND
+        prefetchLba = lba + 1;
+        prefetchPending = true;
+#endif
+        break;
+      }
+      invalidateReadAhead();
+#endif
+
       lbaToTrackSector(lba, &track, &side, &sector);
 
       if (isTrackSectorValid(track, sector))
@@ -547,6 +678,21 @@ void loop() {
         digitalWrite(A2, HIGH);
         result = ArduinoFDC.readSector(track, side, sector, sectorBuffer);
         digitalWrite(A2, LOW);
+
+#if READ_AHEAD_ENABLE
+        if (result == S_OK)
+        {
+#if READ_AHEAD_BACKGROUND
+          // Prefetch the next sector after I2C is re-enabled
+          prefetchLba = lba + 1;
+          prefetchPending = true;
+#else
+          // Read the next sector now, while it is passing under the head
+          readAhead(lba + 1, true);
+#endif
+        }
+#endif
+
         diskStatus = fdcStatusToDiskStatus(result, false);
       }
 
@@ -554,6 +700,9 @@ void loop() {
       break;
 
     case PERFORM_WRITE:
+#if READ_AHEAD_ENABLE
+      invalidateReadAhead();
+#endif
       Serial.print(F("  WRITE @ LBA "));
       Serial.print(lba);
 
@@ -573,6 +722,9 @@ void loop() {
       break;
 
     case PERFORM_FORMAT:
+#if READ_AHEAD_ENABLE
+      invalidateReadAhead();
+#endif
       Serial.println(F("  FORMAT"));
 
       result = ArduinoFDC.formatDisk(sectorBuffer);
@@ -594,10 +746,26 @@ void loop() {
     I2CH_init();
   }
 
+#if READ_AHEAD_ENABLE && READ_AHEAD_BACKGROUND
+  // Background read-ahead: read the next sector while the I2C interface stays enabled.
+  // ArduinoFDC reads with interrupts disabled, so the TWI holds SCL low (clock stretching)
+  // during that time. Requires an I2C master that waits while SCL is held low.
+  else if (prefetchPending)
+  {
+    prefetchPending = false;
+    diskMotorStartTime = millis();
+    readAhead(prefetchLba, false);
+  }
+#endif
+
   // Turn off disk motor after idle timeout
   if (ArduinoFDC.motorRunning() && ((millis() - diskMotorStartTime) >= DISK_MOTOR_IDLE_TIMEOUT_MS))
   {
     Serial.println(F("Disk motor off (Idle timeout)"));
     ArduinoFDC.motorOff();
+#if READ_AHEAD_ENABLE
+    // The disk may be changed while the motor is off
+    invalidateReadAhead();
+#endif
   }
 }

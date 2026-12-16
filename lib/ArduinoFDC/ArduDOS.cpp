@@ -630,9 +630,12 @@ bool xmodemHandlerSendMon(unsigned long no, char* data, int size)
       byte track  = xmodem_sector / (numsec*2);
       byte sector = xmodem_sector % (numsec*2);
       if( sector >= numsec ) { head = 1; sector -= numsec; }
-      
+
+      sector++;
+      performSectorSkew(&sector, SECTOR_SKEW, numsec);
+
       byte r = S_NOHEADER, retry = 5;
-      while( retry>0 && r!=S_OK ) { r = ArduinoFDC.readSector(track, head, sector+1, databuffer); retry--; }
+      while( retry>0 && r!=S_OK ) { r = ArduinoFDC.readSector(track, head, sector, databuffer); retry--; }
       if( r!=S_OK ) { xmodem_status_mon = r; return false; }
       
       xmodem_data_ptr = 0;
@@ -676,7 +679,7 @@ bool xmodemHandlerReceiveMon(unsigned long no, char* data, int size)
       sector = skewMap12[sector-1];
     #endif
 
-      performSectorSkew(&sector, 12, numsec);
+      performSectorSkew(&sector, SECTOR_SKEW, numsec);
 
       byte r = S_NOHEADER, retry = 5;
       while( retry>0 && r!=S_OK ) { r = ArduinoFDC.writeSector(track, head, sector, databuffer, xmodem_verify); retry--; }
