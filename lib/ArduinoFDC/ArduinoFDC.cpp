@@ -169,6 +169,12 @@ static struct DriveGeometryStruct geometry[5] =
 ArduinoFDCClass ArduinoFDC;
 static byte header[7];
 
+// Rotational debug: number of ID headers seen while searching for the requested sector
+// (including the requested one), and the sector number of the first ID header seen.
+// Reset at the start of find_sector.
+static byte idHeadersSeen;
+static byte firstSectorSeen;
+
 
 // digitalWrite function for simulating open-collector outputs.
 // Each output pin must be initialized by digitalWrite(pin, LOW) and pinMode(PIN, INPUT)
@@ -1055,6 +1061,13 @@ static byte wait_header(byte bitlen, byte track, byte side, byte sector)
 
       if( status==S_OK )
         {
+          // rotational debug: count ID headers seen and remember the first one
+          if( header[0]==0xFE )
+            {
+              if( idHeadersSeen==0 ) firstSectorSeen = header[3];
+              if( idHeadersSeen<255 ) idHeadersSeen++;
+            }
+
           // make sure this is an ID record and check whether it contains the
           // expected track/side/sector information and the CRC is ok
           if( header[0]==0xFE && (track==0xFF || track==header[1]) && side==header[2] && sector==header[3] )
@@ -1138,6 +1151,10 @@ static byte find_sector(byte driveType, byte bitLength, byte track, byte side, b
 {
   // select side
   digitalWriteOC(PIN_SIDE, side>0 ? LOW : HIGH);
+
+  // reset rotational debug
+  idHeadersSeen = 0;
+  firstSectorSeen = 0;
 
   // wait for sector header
   byte res = wait_header(bitLength, -1, side, sector);
@@ -1642,8 +1659,20 @@ void ArduinoFDCClass::motorOff()
 
 
 bool ArduinoFDCClass::motorRunning() const
-{ 
+{
   return m_motorState[m_currentDrive];
+}
+
+
+byte ArduinoFDCClass::lastHeadersSkipped() const
+{
+  return idHeadersSeen>0 ? idHeadersSeen-1 : 0;
+}
+
+
+byte ArduinoFDCClass::lastFirstSectorSeen() const
+{
+  return firstSectorSeen;
 }
 
 

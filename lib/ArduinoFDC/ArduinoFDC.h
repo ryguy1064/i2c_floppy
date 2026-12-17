@@ -124,6 +124,14 @@ class ArduinoFDCClass
   // Returns true if the disk drive motor is currently running
   bool motorRunning() const;
 
+  // Rotational debug for the last readSector/writeSector call:
+  // number of other sector ID headers that passed under the head before the requested
+  // sector was found (0 = the requested sector was the next one to arrive), and the
+  // sector number of the first ID header seen (0 if none was seen).
+  // Each skipped header is about (one revolution / numSectors()) of waiting.
+  byte lastHeadersSkipped() const;
+  byte lastFirstSectorSeen() const;
+
  private:
   void driveSelect(bool state) const;
   void setDensityPin();

@@ -95,6 +95,12 @@ disk_status_t diskStatus = STATUS_OK;
 // When 0, the next sector is read back-to-back with the requested one while I2C is disabled.
 #define READ_AHEAD_BACKGROUND  0
 
+// Rotational debug: after each disk read, print how many other sector headers passed under
+// the head before the requested sector was found. For a read-ahead, 0 means the next sector
+// was caught as it arrived; about numSectors-1 means it was missed and the read waited a full
+// revolution (a skew between consecutive LBAs would then be needed).
+#define ROTATION_DEBUG  0
+
 extern FATFS FatFs;
 
 // Sector and data buffer (currently served to the I2C interface).
@@ -566,6 +572,36 @@ disk_status_t fdcStatusToDiskStatus(uint8_t diskStatus, bool isWrite)
   }
 }
 
+#if ROTATION_DEBUG
+// Print rotational debug for a read: headers skipped, approx. wait, first sector seen
+static void printRotation(const __FlashStringHelper *label, uint16_t targetLba, uint8_t skipped, uint8_t firstSeen)
+{
+  uint8_t numSectors = ArduinoFDC.numSectors();
+
+  Serial.print(label);
+  Serial.print(targetLba);
+  Serial.print(F(": skipped "));
+  Serial.print(skipped);
+  Serial.print(F(" hdrs (~"));
+  // Approximate, assuming 300 RPM (200 ms per revolution)
+  Serial.print((uint16_t)skipped * 200 / numSectors);
+  Serial.print(F(" ms), first seen sector "));
+  Serial.print(firstSeen);
+  if (skipped == 0)
+  {
+    Serial.println(F(" -> caught on arrival"));
+  }
+  else if (skipped >= numSectors - 1)
+  {
+    Serial.println(F(" -> MISSED, waited a full revolution"));
+  }
+  else
+  {
+    Serial.println();
+  }
+}
+#endif
+
 #if READ_AHEAD_ENABLE
 // Read nextLba into the read-ahead buffer.
 // In foreground mode this must run immediately after nextLba-1 was read: with SECTOR_SKEW 1 the
@@ -604,6 +640,11 @@ static void readAhead(uint16_t nextLba, bool sameTrackOnly)
   Serial.print(F("  READ-AHEAD @ LBA "));
   Serial.print(nextLba);
   Serial.println(aheadValid ? F(" OK") : F(" FAILED"));
+
+#if ROTATION_DEBUG
+  printRotation(F("    rotation READ-AHEAD LBA "), nextLba,
+                ArduinoFDC.lastHeadersSkipped(), ArduinoFDC.lastFirstSectorSeen());
+#endif
 }
 #endif
 
@@ -679,6 +720,12 @@ void loop() {
         result = ArduinoFDC.readSector(track, side, sector, sectorBuffer);
         digitalWrite(A2, LOW);
 
+#if ROTATION_DEBUG
+        // Capture now (cheap); print after the read-ahead, which is time critical
+        uint8_t rotSkipped = ArduinoFDC.lastHeadersSkipped();
+        uint8_t rotFirstSeen = ArduinoFDC.lastFirstSectorSeen();
+#endif
+
 #if READ_AHEAD_ENABLE
         if (result == S_OK)
         {
@@ -691,6 +738,10 @@ void loop() {
           readAhead(lba + 1, true);
 #endif
         }
+#endif
+
+#if ROTATION_DEBUG
+        printRotation(F("    rotation READ LBA "), lba, rotSkipped, rotFirstSeen);
 #endif
 
         diskStatus = fdcStatusToDiskStatus(result, false);
