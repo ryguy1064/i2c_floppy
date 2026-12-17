@@ -283,12 +283,20 @@ bool XModem::transmitFrames(transfer_t transfer)
 {
 	this->blockNo = 1;
 	this->blockNoExt = 1;
+	// A NAK asks for the same block again: only fetch new data after an
+	// ACK, or a resend carries the next block's data under the old number.
+	bool needData = true;
+	int naks = 0;
 	// use this only in unit tetsing
 	//memset(this->buffer, 'A', 128);
 	while(1)
 	{
 		//get data
-		if (this->dataHandler != NULL)
+		if (!needData)
+		{
+			// resend the block already in the buffer
+		}
+		else if (this->dataHandler != NULL)
 		{
 			if( false == 
 			    this->dataHandler(this->blockNoExt, this->buffer+3, 
@@ -344,12 +352,20 @@ bool XModem::transmitFrames(transfer_t transfer)
 			case XModem::ACK: //data is ok - go to next chunk
 				this->blockNo++;
 				this->blockNoExt++;
-				continue;
-			case XModem::NACK: //resend data
+				needData = true;
+				naks = 0;
 				continue;
 			case XModem::CAN: //abort transmision
 				return false;
-
+			default: //NAK, or no answer: resend the same data
+				needData = false;
+				if (++naks >= 10)
+				{
+					this->dataWrite(XModem::CAN);
+					this->dataWrite(XModem::CAN);
+					return false;
+				}
+				continue;
 		}
 	
 	}
